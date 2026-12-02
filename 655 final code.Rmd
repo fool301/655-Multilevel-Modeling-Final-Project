@@ -1,0 +1,324 @@
+---
+title: "Home-Court Advantage in Pre-Game Win Probability"
+subtitle: "A three-level analysis of NCAA Division I men's basketball, 2025–26"
+author: "Your Name"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+  word_document:
+    toc: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 7, fig.height = 4.5, fig.align = "center")
+library(readxl)
+library(lme4)
+library(lmerTest)
+library(knitr)
+
+# helper: p-value formatting
+fmt_p <- function(p) ifelse(p < .001, "< .001", sprintf("%.3f", p))
+```
+
+# Introduction
+
+**Research questions**
+
+1. How much weight do betting markets give to home-court advantage?
+2. Does home-court advantage vary across teams, and which covariates (power conference, ranking, week of the season, conference game, opponent strength, attendance) are associated with that variation?
+3. Does home-court advantage vary within conferences, between conferences, or both?
+
+# Data
+
+```{r data}
+d <- as.data.frame(read_excel("cbb final data.xlsx", sheet = "Model_Data"))
+d$team_id    <- factor(d$team_id)
+d$conference <- factor(d$conference)
+d$opp_id     <- factor(d$opp_id)
+
+# teams are nested in conferences (each team in exactly one conference)
+stopifnot(all(tapply(d$conference, d$team_id, function(x) length(unique(x))) == 1))
+```
+
+```{r sample-table}
+sample_tab <- data.frame(
+  Level = c("1", "2", "3"),
+  Unit  = c("Team-game", "Team", "Conference"),
+  N     = c(nrow(d), nlevels(d$team_id), nlevels(d$conference)),
+  Notes = c(paste(length(unique(d$game_id)), "games"),
+            paste(min(table(d$team_id)), "to", max(table(d$team_id)), "games per team"),
+            paste(sum(d$Power[!duplicated(d$conference)]), "power conferences"))
+)
+kable(sample_tab, caption = "Sample at each level")
+```
+
+**Variables**
+
+| Variable | Level | Definition |
+|---|---|---|
+| logit(WP) | 1 | Outcome: log(WP / (1 − WP)), the pre-game log-odds of winning |
+| Home | 1 | 1 = home, 0 = away; group-mean centered within team |
+| OppRating | 1 | Opponent's schedule-adjusted rating in points (least-squares rating from all 2025–26 D-I results); grand-mean centered |
+| ConfGame | 1 | 1 = conference game |
+| Week | 1 | Week of the season; grand-mean centered |
+| TeamRanked, OppRanked | 1 | 1 = team / opponent in the AP top 25 that week |
+| PctHome | 2 | Team's share of games played at home (control); centered |
+| Att | 2 | Team's average home attendance (thousands); centered |
+| Power | 3 | 1 = ACC, Big East, Big Ten, Big 12 or SEC |
+
+## Centering
+
+```{r centering}
+# Level 1: Home group-mean centered within team (it gets random slopes)
+d$PctHome   <- ave(d$home, d$team_id)
+d$Home_GrpC <- d$home - d$PctHome
+
+# Level 1: continuous predictors grand-mean centered
+d$OppRating_C <- d$OppRating - mean(d$OppRating)
+d$Week_C      <- d$Week - mean(d$Week)
+
+# Level 2: team variables centered at the mean across teams (one row per team)
+teams <- d[!duplicated(d$team_id), ]
+d$PctHome_C <- d$PctHome - mean(teams$PctHome)
+d$Att_C     <- d$AvgHomeAtt_k - mean(teams$AvgHomeAtt_k)
+```
+
+## Descriptives
+
+```{r descriptives}
+desc <- aggregate(win_prob ~ ConfGame + home, data = d, FUN = mean)
+desc$ConfGame <- ifelse(desc$ConfGame == 1, "Conference", "Non-conference")
+desc$home     <- ifelse(desc$home == 1, "Home", "Away")
+desc <- reshape(desc, idvar = "ConfGame", timevar = "home", direction = "wide")
+names(desc) <- c("Game type", "Away", "Home")
+kable(desc, digits = 3, caption = "Mean pre-game win probability")
+```
+
+```{r hist, fig.height = 3.5}
+hist(d$logit_wp, breaks = 60, col = "grey80", border = "white",
+     main = "Distribution of the outcome", xlab = "Pre-game log-odds of winning")
+```
+
+# Model Building Plan
+
+M0: null model with random intercepts for teams and conferences.
+M1: add all covariates, with a fixed home slope.
+M2: home slope varies across teams (within conferences).
+M3: home slope varies across conferences.
+M4: adds cross-level interactions between Home and ConfGame, TeamRanked, Att and Power (final model).
+
+
+
+
+## Null model
+
+```{r m0}
+M0 <- lmer(logit_wp ~ 1 + (1 | conference/team_id), data = d)
+vc0 <- as.data.frame(VarCorr(M0))
+v_conf <- vc0$vcov[vc0$grp == "conference"]
+v_team <- vc0$vcov[vc0$grp == "team_id:conference"]
+v_res  <- vc0$vcov[vc0$grp == "Residual"]
+tot <- v_conf + v_team + v_res
+kable(data.frame(Level = c("Conference", "Team", "Game"),
+                 Variance = c(v_conf, v_team, v_res),
+                 Proportion = c(v_conf, v_team, v_res) / tot),
+      digits = 3, caption = "Variance decomposition, null model (M0)")
+```
+
+## Adding covariates
+
+```{r m1}
+M1 <- lmer(logit_wp ~ Home_GrpC + OppRating_C + ConfGame + Week_C + TeamRanked + OppRanked +
+             PctHome_C + Att_C + Power + (1 | conference/team_id), data = d)
+a01 <- anova(M0, M1)
+```
+
+## Random home slopes: within or between conferences?
+
+```{r slopes}
+M2  <- update(M1, . ~ . - (1 | conference/team_id) +
+                (1 | conference) + (Home_GrpC | conference:team_id))
+M3  <- update(M1, . ~ . - (1 | conference/team_id) +
+                (Home_GrpC | conference) + (1 | conference:team_id))
+M3b <- update(M3, . ~ . + (0 + Home_GrpC | conference:team_id))   # team slope added to M3
+
+a12  <- anova(M1, M2,  refit = FALSE)
+a13  <- anova(M1, M3,  refit = FALSE)
+a33b <- anova(M3, M3b, refit = FALSE)
+
+lrt_row <- function(a, label) data.frame(
+  Comparison = label, Chisq = a$Chisq[2], df = a$Df[2], p = fmt_p(a[["Pr(>Chisq)"]][2]))
+kable(rbind(lrt_row(a12,  "M1 vs M2: team-level home slope"),
+            lrt_row(a13,  "M1 vs M3: conference-level home slope"),
+            lrt_row(a33b, "M3 vs M3b: team slope added to M3")),
+      digits = 2, caption = "Likelihood ratio tests for random home slopes (REML)")
+```
+
+## Cross-level interactions
+
+```{r m4}
+M4 <- lmer(logit_wp ~ Home_GrpC * (ConfGame + TeamRanked + Att_C + Power) +
+             OppRating_C + Week_C + OppRanked + PctHome_C +
+             (Home_GrpC | conference) + (1 | conference:team_id), data = d)
+a34 <- anova(M3, M4)
+
+slope_var <- function(m) {
+  v <- as.data.frame(VarCorr(m))
+  v$vcov[v$grp == "conference" & v$var1 == "Home_GrpC" & is.na(v$var2)]
+}
+expl <- 1 - slope_var(M4) / slope_var(M3)
+```
+
+## Model comparison
+
+```{r compare}
+mods <- list(M0 = M0, M1 = M1, M2 = M2, M3 = M3, M4 = M4)
+ml <- lapply(mods, refitML)
+kable(data.frame(Model = names(mods),
+                 Parameters = sapply(ml, function(m) attr(logLik(m), "df")),
+                 Deviance = sapply(ml, deviance),
+                 AIC = sapply(ml, AIC),
+                 BIC = sapply(ml, BIC), row.names = NULL),
+      digits = 1, caption = "Model fit (ML)")
+```
+
+LATEX FINAL MODEL
+The final model (M4) is:
+
+$$
+\begin{aligned}
+\textbf{Level 1:}\quad \text{logit(WP)}_{ijk} &= \pi_{0jk} + \pi_{1jk}\,\text{Home}_{ijk} + \pi_{2jk}\,\text{OppRating}_{ijk} + \pi_{3jk}\,\text{ConfGame}_{ijk} + \pi_{4jk}\,\text{Week}_{ijk} \\
+&\quad + \pi_{5jk}\,\text{TeamRanked}_{ijk} + \pi_{6jk}\,\text{OppRanked}_{ijk} \\
+&\quad + \pi_{7jk}(\text{Home} \times \text{ConfGame})_{ijk} + \pi_{8jk}(\text{Home} \times \text{TeamRanked})_{ijk} + e_{ijk} \\[6pt]
+\textbf{Level 2:}\quad \pi_{0jk} &= \beta_{00k} + \beta_{01}\,\text{PctHome}_{jk} + \beta_{02}\,\text{Att}_{jk} + r_{0jk} \\
+\pi_{1jk} &= \beta_{10k} + \beta_{11}\,\text{Att}_{jk} \\
+\pi_{pjk} &= \beta_{p0}, \quad p = 2, \dots, 8 \\[6pt]
+\textbf{Level 3:}\quad \beta_{00k} &= \gamma_{000} + \gamma_{001}\,\text{Power}_k + u_{00k} \\
+\beta_{10k} &= \gamma_{100} + \gamma_{101}\,\text{Power}_k + u_{10k} \\[6pt]
+e_{ijk} \sim N(0, \sigma^2), \quad r_{0jk} &\sim N(0, \tau_{\pi}), \quad
+\begin{pmatrix} u_{00k} \\ u_{10k} \end{pmatrix} \sim N\!\left(\mathbf{0},
+\begin{pmatrix} \tau_{\beta 00} & \tau_{\beta 01} \\ \tau_{\beta 01} & \tau_{\beta 11} \end{pmatrix}\right)
+\end{aligned}
+$$
+
+
+
+# Results
+
+```{r final-fixed}
+final <- M4
+fe <- summary(final)$coefficients
+fe_tab <- data.frame(Term = rownames(fe), Estimate = fe[, "Estimate"], SE = fe[, "Std. Error"],
+                     df = fe[, "df"], t = fe[, "t value"], p = fmt_p(fe[, "Pr(>|t|)"]),
+                     row.names = NULL)
+kable(fe_tab, digits = 3, caption = "Fixed effects, final model (REML)")
+```
+
+```{r final-random}
+vcf <- as.data.frame(VarCorr(final))
+vcf$Level <- c("conference:team_id" = "Team", conference = "Conference",
+               Residual = "Game")[vcf$grp]
+vcf$Term <- ifelse(is.na(vcf$var2), vcf$var1, "Correlation (intercept, home)")
+vcf$Term[vcf$grp == "Residual"] <- "Residual"
+kable(vcf[, c("Level", "Term", "vcov", "sdcor")], digits = 4,
+      col.names = c("Level", "Term", "Variance / covariance", "SD / correlation"),
+      row.names = FALSE, caption = "Random effects, final model")
+```
+
+## RQ1: How much is home court worth?
+
+```{r rq1}
+g <- fixef(final)
+pts <- abs(g["OppRating_C"])
+cases <- data.frame(
+  Case = c("Non-conference, non-power", "Conference game, non-power",
+           "Non-conference, power", "Conference game, power"),
+  LogOdds = c(g["Home_GrpC"],
+              g["Home_GrpC"] + g["Home_GrpC:ConfGame"],
+              g["Home_GrpC"] + g["Home_GrpC:Power"],
+              g["Home_GrpC"] + g["Home_GrpC:ConfGame"] + g["Home_GrpC:Power"]))
+cases$WinProb   <- plogis(cases$LogOdds / 2)
+cases$PointsVsNeutral <- cases$LogOdds / pts / 2
+kable(cases, digits = 3, row.names = FALSE,
+      col.names = c("Case (unranked team, average attendance)", "Home vs away (log-odds)",
+                    "Win prob. vs equal opponent", "Edge over neutral (points)"),
+      caption = "Home-court advantage priced by the market")
+ci <- confint(final, parm = "Home_GrpC", method = "Wald")
+```
+
+## RQ2: Which covariates change the home effect?
+
+```{r rq2}
+ix <- grep("Home_GrpC:", rownames(fe))
+kable(data.frame(Interaction = rownames(fe)[ix], Estimate = fe[ix, "Estimate"],
+                 SE = fe[ix, "Std. Error"], p = fmt_p(fe[ix, "Pr(>|t|)"]), row.names = NULL),
+      digits = 3, caption = "Cross-level and Level 1 interactions with Home")
+att <- quantile(d$Att_C[!duplicated(d$team_id)], c(.1, .9))
+att_raw <- quantile(d$AvgHomeAtt_k[!duplicated(d$team_id)], c(.1, .9))
+wp_att <- plogis((g["Home_GrpC"] + g["Home_GrpC:Att_C"] * att) / 2)
+```
+
+## RQ3: Within or between conferences?
+
+```{r rq3, fig.height = 7.5}
+re_c <- ranef(final)$conference
+pw <- d$Power[match(rownames(re_c), d$conference)]
+conf_eff <- data.frame(Conference = rownames(re_c), Power = pw,
+                       HomeEffect = g["Home_GrpC"] + g["Home_GrpC:Power"] * pw + re_c$Home_GrpC)
+conf_eff$WinProb <- plogis(conf_eff$HomeEffect / 2)
+conf_eff <- conf_eff[order(conf_eff$HomeEffect), ]
+dotchart(conf_eff$HomeEffect, labels = conf_eff$Conference, cex = 0.8,
+         color = ifelse(conf_eff$Power == 1, "firebrick", "grey30"), pch = 19,
+         xlab = "Home effect (log-odds, home vs away)",
+         main = "Home-court advantage by conference\n(red = power conference)")
+sd_conf <- sqrt(slope_var(final))
+cor_conf <- attr(VarCorr(final)$conference, "correlation")[1, 2]
+```
+
+# Robustness checks
+
+```{r robust}
+R1 <- update(final, . ~ . + (1 | opp_id))                          # crossed opponent effect
+R2 <- update(final, . ~ . - Home_GrpC:ConfGame - ConfGame,
+             data = subset(d, ConfGame == 1))                       # conference games only
+rob <- rbind(final = summary(final)$coefficients["Home_GrpC", 1:2],
+             R1    = summary(R1)$coefficients["Home_GrpC", 1:2],
+             R2    = summary(R2)$coefficients["Home_GrpC", 1:2])
+kable(data.frame(Model = c("Final model (non-conference games)",
+                           "+ crossed opponent intercept",
+                           "Conference games only"),
+                 Estimate = rob[, 1], SE = rob[, 2], row.names = NULL),
+      digits = 3, caption = "Home effect under alternative specifications")
+```
+
+# Assumption checks
+
+```{r diag-l1, fig.width = 9, fig.height = 4}
+par(mfrow = c(1, 2))
+plot(fitted(final), resid(final), pch = 16, cex = 0.3, col = rgb(0, 0, 0, .3),
+     xlab = "Fitted values", ylab = "Level 1 residuals", main = "Residuals vs fitted")
+abline(h = 0, col = "red")
+qqnorm(resid(final), main = "Level 1 residuals", pch = 16, cex = 0.3); qqline(resid(final), col = "red")
+```
+
+```{r diag-l23, fig.width = 9, fig.height = 3.5}
+re_t <- ranef(final)$`conference:team_id`
+par(mfrow = c(1, 3))
+qqnorm(re_t[, "(Intercept)"], main = "Team intercepts");       qqline(re_t[, "(Intercept)"], col = "red")
+qqnorm(re_c[, "(Intercept)"], main = "Conference intercepts"); qqline(re_c[, "(Intercept)"], col = "red")
+qqnorm(re_c[, "Home_GrpC"],   main = "Conference home slopes"); qqline(re_c[, "Home_GrpC"], col = "red")
+```
+
+# References
+
+Gilani, S. (2021). *hoopR: The SportsDataverse's R package for men's basketball data* [R package]. https://hoopr.sportsdataverse.org
+
+Raudenbush, S. W., & Bryk, A. S. (2002). *Hierarchical linear models* (2nd ed.). Sage.
+
+Snijders, T. A. B., & Bosker, R. J. (2012). *Multilevel analysis* (2nd ed.). Sage.
+
+van Bommel, M., et al. (2019). Home sweet home: Quantifying home court advantages for NCAA basketball statistics. arXiv:1909.04817.
